@@ -302,7 +302,8 @@ class TestRunTtsCommand:
             model=DEFAULT_TTS_MODEL,
             input_text="hello",
             voice="Zephyr",
-            response_format="mp3",
+            # Gemini TTS rejects mp3, so a request without a format option asks for pcm.
+            response_format="pcm",
             instructions=None,
             user=build_safety_identifier(42),
             session_id="tts:999",
@@ -546,6 +547,50 @@ class TestRunTtsCommandSpeechEndpoint:
 
         kwargs = cog.openrouter_client.create_audio_speech.await_args.kwargs
         assert kwargs["response_format"] == requested
+
+    @pytest.mark.parametrize(
+        "model_id",
+        [
+            "google/gemini-3.8-flash-tts",
+            "google/gemini-3.8-flash-lite-tts",
+            "google/gemini-2.5-pro-tts",
+            "heygen/heygen-voice-1",
+            "heygen/heygen-voice-1-turbo",
+        ],
+    )
+    def test_omitted_format_asks_models_without_mp3_for_pcm(self, model_id):
+        # The speech catalog lists only pcm/wav (Gemini TTS) or pcm (HeyGen Voice) for these.
+        cog = self._speech_cog(ModelInfo(id=model_id, name=model_id, output_modalities=["speech"]))
+
+        send = self._run(cog, _make_ctx(), input_text="Hi.")
+
+        assert cog.openrouter_client.create_audio_speech.await_args.kwargs["response_format"] == (
+            "pcm"
+        )
+        assert "**Response Format:** wav\n" in send.await_args.kwargs["embeds"][0].description
+
+    @pytest.mark.parametrize(
+        "model_id", ["hexgrad/kokoro-82m", "elevenlabs/eleven-v3", "google-tts/unknown"]
+    )
+    def test_omitted_format_asks_other_models_for_mp3(self, model_id):
+        # Unknown models keep mp3; `create_audio_speech` repeats a rejected mp3 with pcm.
+        cog = self._speech_cog(ModelInfo(id=model_id, name=model_id, output_modalities=["speech"]))
+
+        self._run(cog, _make_ctx(), input_text="Hi.")
+
+        assert cog.openrouter_client.create_audio_speech.await_args.kwargs["response_format"] == (
+            "mp3"
+        )
+
+    def test_explicit_mp3_is_sent_to_a_model_without_mp3(self, mixed_modality_models):
+        # A format the user picks is sent as chosen; the client's pcm retry handles the 400.
+        cog = self._speech_cog(mixed_modality_models[DEFAULT_TTS_MODEL])
+
+        self._run(cog, _make_ctx(), input_text="Hi.", response_format="mp3")
+
+        assert cog.openrouter_client.create_audio_speech.await_args.kwargs["response_format"] == (
+            "mp3"
+        )
 
     def test_sends_mp3_unchanged_when_the_model_returns_mp3(self):
         cog = self._speech_cog(

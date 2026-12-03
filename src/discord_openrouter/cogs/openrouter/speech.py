@@ -57,6 +57,10 @@ CHAT_AUDIO_PCM16_MODEL_PREFIXES = ("openai/",)
 # Lyria, the other `audio` output family, generates music from a prompt and does not.
 CHAT_AUDIO_READ_ALOUD_MODEL_PREFIXES = ("openai/",)
 CHAT_AUDIO_DEFAULT_VOICES = {"openai/": "alloy"}
+# `/audio/speech` models that answer 400 to `mp3` (Gemini TTS, HeyGen Voice; the speech
+# catalog lists no `mp3` for them). When the format option is left out they are
+# asked for `pcm` first; a format the user picks is sent as chosen.
+SPEECH_ENDPOINT_NO_MP3_MODEL_PREFIXES = ("google/gemini-", "heygen/")
 SPEECH_MEDIA_TYPE_FORMATS = {
     "audio/mpeg": "mp3",
     "audio/mp3": "mp3",
@@ -154,6 +158,7 @@ async def run_tts_command(
                 voice=normalized_voice,
                 instructions=instructions,
                 response_format=response_format,
+                format_was_chosen=chosen_format is not None,
             )
         else:
             result = await _synthesize_with_chat_audio(
@@ -341,14 +346,25 @@ async def _synthesize_with_speech_endpoint(
     voice: str | None,
     instructions: str | None,
     response_format: str,
+    format_was_chosen: bool = False,
 ) -> _TtsResult:
     # Some providers refuse a request without a voice, so a blank voice option sends the
     # first voice the catalog lists for the model.
     resolved_voice = voice or (
         model_info.supported_voices[0] if model_info.supported_voices else None
     )
-    # `/audio/speech` offers only mp3 and pcm; every other choice is delivered as WAV.
+    # `/audio/speech` accepts mp3, pcm and wav, but only pcm works on every model: Gemini
+    # TTS and HeyGen Voice reject mp3, and most models reject wav. The bot requests mp3 or
+    # pcm. Every choice other than mp3 requests pcm and is delivered as WAV, and so does
+    # an omitted format on a SPEECH_ENDPOINT_NO_MP3_MODEL_PREFIXES model. The bot asks for
+    # pcm rather than wav because it builds the WAV header itself from the Content-Type.
     requested_format = "mp3" if response_format == "mp3" else "pcm"
+    if (
+        requested_format == "mp3"
+        and not format_was_chosen
+        and model_info.id.startswith(SPEECH_ENDPOINT_NO_MP3_MODEL_PREFIXES)
+    ):
+        requested_format = "pcm"
     response_payload = await cog.openrouter_client.create_audio_speech(
         model=model_info.id,
         input_text=input_text,

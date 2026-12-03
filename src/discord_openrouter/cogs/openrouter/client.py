@@ -11,6 +11,7 @@ import time
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -27,6 +28,10 @@ from ...config import (
 from ...util import ModelInfo, parse_model_info
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+# Hosts that receive the API key when a URL comes from a response (video `polling_url`,
+# `unsigned_urls`). OpenRouter can return regional hosts, so this is a host list and not a
+# prefix check against `OPENROUTER_BASE_URL`; the scheme must be https.
+OPENROUTER_API_KEY_HOSTS = frozenset({"openrouter.ai", "eu.openrouter.ai", "us.openrouter.ai"})
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 # OpenRouter may send `Retry-After` on these statuses, and on a 402 whose
 # `error.metadata.limit_source` is the in-flight budget (errors-and-debugging, limits docs).
@@ -90,6 +95,20 @@ def compute_retry_delay(attempt: int, *, retry_after: str | None = None) -> floa
         return min(parsed_retry_after, RETRY_AFTER_MAX_SECONDS)
     base_delay = INITIAL_RETRY_DELAY_SECONDS * (2 ** (attempt - 1))
     return base_delay + random.uniform(0.0, base_delay * RETRY_JITTER_RATIO)
+
+
+def is_openrouter_api_url(url: str) -> bool:
+    """True when `url` is https on a host in `OPENROUTER_API_KEY_HOSTS`.
+
+    The host is parsed, so `https://openrouter.ai.example/` and
+    `https://example.com/openrouter.ai/` do not match.
+    """
+    try:
+        parts = urlsplit(url)
+        hostname = parts.hostname
+    except ValueError:
+        return False
+    return parts.scheme == "https" and hostname in OPENROUTER_API_KEY_HOSTS
 
 
 def _is_in_flight_budget_error(response: httpx.Response) -> bool:
@@ -337,10 +356,12 @@ class OpenRouterClient:
     ) -> dict[str, Any]:
         """Synthesize speech with `POST /audio/speech`, the endpoint for `speech` models.
 
-        `response_format` is `mp3` or `pcm`. When a model answers 400 to `mp3`, the request
+        The bot passes `response_format` `mp3` or `pcm`; the endpoint also accepts `wav`,
+        which the bot does not request. When a model answers 400 to `mp3`, the request
         is repeated once with `pcm` and the model is remembered, so later requests ask it
-        for `pcm` directly. The result holds the raw audio, its `Content-Type`, the format
-        that was requested, and the `X-Generation-Id` header for `get_generation`.
+        for `pcm` directly; `speech.py` already asks the models it knows reject `mp3` for
+        `pcm` when no format was chosen. The result holds the raw audio, its `Content-Type`,
+        the format that was requested, and the `X-Generation-Id` header for `get_generation`.
         """
         if response_format != "pcm" and model in self._pcm_only_speech_models:
             response_format = "pcm"
@@ -533,13 +554,29 @@ class OpenRouterClient:
         job_id: str | None = None,
         polling_url: str | None = None,
     ) -> dict[str, Any]:
+        """Return the video job status.
+
+        The API key goes only to OpenRouter hosts (`is_openrouter_api_url`). A `polling_url`
+        on any other host is not used: the job is read from `GET /videos/{job_id}` instead.
+        """
+        if polling_url and not is_openrouter_api_url(polling_url):
+            logger.warning(
+                "Ignoring video polling URL %r: not https on an OpenRouter host",
+                polling_url[:200],
+            )
+            polling_url = None
+            if not job_id:
+                raise OpenRouterApiError(
+                    "The video polling URL is not an OpenRouter address and the job ID is"
+                    " missing, so the job status cannot be read."
+                )
         if not polling_url and not job_id:
             raise OpenRouterApiError("A video polling URL or job ID is required.")
 
         timeout = httpx.Timeout(connect=30.0, read=120.0, write=30.0, pool=30.0)
         response = await _request_with_retries(
             "GET",
-            polling_url or f"{OPENROUTER_BASE_URL}/videos/{job_id}",
+            polling_url or f"{OPENROUTER_BASE_URL}/videos/{quote(job_id or '', safe='')}",
             timeout=timeout,
             headers=self._request_headers(),
         )
@@ -549,7 +586,11 @@ class OpenRouterClient:
         return response.json()
 
     async def download_file_bytes(self, url: str) -> tuple[bytes, str | None]:
-        headers = self._request_headers() if "openrouter.ai/" in url else None
+        """Download `url`, sending the API key only when it is on an OpenRouter host.
+
+        httpx removes the `Authorization` header when a redirect leads to another origin.
+        """
+        headers = self._request_headers() if is_openrouter_api_url(url) else None
         timeout = httpx.Timeout(connect=30.0, read=600.0, write=30.0, pool=30.0)
         response = await _request_with_retries(
             "GET",
@@ -780,6 +821,12 @@ def _message_from_provider_body(body: Any) -> str | None:
 
 
 async def _collect_audio_stream(lines) -> dict[str, Any]:
+    """Assemble a streamed chat-audio response.
+
+    A failure after the HTTP 200 arrives as a chunk with a top-level `error` and a choice
+    whose `finish_reason` is `error`. Either one raises `OpenRouterApiError`, also when
+    audio was already received, so a cut-off clip is not delivered as a success.
+    """
     audio_chunks: list[str] = []
     transcript_parts: list[str] = []
     text_parts: list[str] = []
@@ -805,6 +852,12 @@ async def _collect_audio_stream(lines) -> dict[str, Any]:
             usage = chunk["usage"]
 
         choice = (chunk.get("choices") or [None])[0]
+        if chunk.get("error") or (
+            isinstance(choice, dict) and choice.get("finish_reason") == "error"
+        ):
+            raise OpenRouterApiError(
+                _stream_error_message(chunk, audio_received=bool(audio_chunks))
+            )
         if not isinstance(choice, dict):
             continue
         delta = choice.get("delta") or {}
@@ -837,6 +890,17 @@ async def _collect_audio_stream(lines) -> dict[str, Any]:
         "usage": usage,
         "model": resolved_model,
     }
+
+
+def _stream_error_message(chunk: dict[str, Any], *, audio_received: bool) -> str:
+    error = chunk.get("error")
+    message = _message_from_error_payload(chunk)
+    if not message and isinstance(error, str) and error.strip():
+        message = error.strip()
+    message = message or "The model reported an error while streaming audio."
+    if audio_received:
+        return f"The audio stream stopped before the end: {message}"
+    return message
 
 
 def _decode_base64_chunks(chunks: list[str]) -> bytes:

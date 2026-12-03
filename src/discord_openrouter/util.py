@@ -350,8 +350,10 @@ def extract_url_citations(message: dict[str, Any]) -> list[dict[str, str]]:
     if not isinstance(annotations, list):
         return []
 
-    citations: list[dict[str, str]] = []
-    seen_urls: set[str] = set()
+    cited: list[dict[str, str]] = []
+    uncited: list[dict[str, str]] = []
+    seen_cited: set[str] = set()
+    seen_uncited: set[str] = set()
     for annotation in annotations:
         if not isinstance(annotation, dict) or annotation.get("type") != "url_citation":
             continue
@@ -360,8 +362,8 @@ def extract_url_citations(message: dict[str, Any]) -> list[dict[str, str]]:
             continue
         # `uncited: true` marks a page that was consulted but not quoted. Chat completions
         # nest the flag in `url_citation`; the Responses API puts it on the annotation itself.
-        if citation_payload.get("uncited") is True or annotation.get("uncited") is True:
-            continue
+        is_uncited = citation_payload.get("uncited") is True or annotation.get("uncited") is True
+        citations, seen_urls = (uncited, seen_uncited) if is_uncited else (cited, seen_cited)
 
         url = citation_payload.get("url")
         if not isinstance(url, str):
@@ -383,7 +385,10 @@ def extract_url_citations(message: dict[str, Any]) -> list[dict[str, str]]:
             }
         )
 
-    return citations
+    # Uncited pages are left out only when at least one cited annotation has a URL.
+    # OpenRouter can mark every page uncited, even a page the answer links, and then all
+    # of them are listed.
+    return cited or uncited
 
 
 def chunk_text(text: str, *, chunk_size: int = CHUNK_TEXT_SIZE) -> list[str]:

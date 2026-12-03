@@ -1642,3 +1642,251 @@ def test_decode_base64_chunks_handles_splits_inside_a_group(cut):
         _decode_base64_chunks([base64.b64encode(b"ab").decode(), encoded[:cut], encoded[cut:]])
         == b"ab" + raw
     )
+
+
+def _install_header_recording_transport(monkeypatch, handler):
+    """Route client.py's httpx.AsyncClient through a MockTransport that records each request.
+
+    `handler(request)` returns the response. Returns the list of recorded requests, each
+    as (url, Authorization header or None).
+    """
+    real_async_client = client_module.httpx.AsyncClient
+    seen: list[tuple[str, str | None]] = []
+
+    def recording_handler(request):
+        seen.append((str(request.url), request.headers.get("Authorization")))
+        return handler(request)
+
+    def async_client(**kwargs):
+        return real_async_client(
+            transport=client_module.httpx.MockTransport(recording_handler), **kwargs
+        )
+
+    monkeypatch.setattr(client_module.httpx, "AsyncClient", async_client)
+    monkeypatch.setattr(client_module.asyncio, "sleep", AsyncMock())
+    return seen
+
+
+def _video_bytes_response(_request):
+    return client_module.httpx.Response(
+        200, content=b"video-bytes", headers={"Content-Type": "video/mp4"}
+    )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://openrouter.ai/api/v1/videos/job-1/content?index=0",
+        "https://eu.openrouter.ai/api/v1/videos/job-1/content?index=0",
+        "https://us.openrouter.ai/api/v1/videos/job-1/content?index=0",
+        "https://OpenRouter.AI:443/api/v1/videos/job-1/content?index=0",
+    ],
+)
+def test_download_file_bytes_sends_the_key_to_openrouter_hosts(monkeypatch, url):
+    seen = _install_header_recording_transport(monkeypatch, _video_bytes_response)
+    client = OpenRouterClient(api_key="test-key")
+
+    content, content_type = asyncio.run(client.download_file_bytes(url))
+
+    assert (content, content_type) == (b"video-bytes", "video/mp4")
+    assert [auth for _, auth in seen] == ["Bearer test-key"]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://openrouter.ai.evil.example/api/v1/videos/job-1/content",
+        "https://evil.example/openrouter.ai/x",
+        "http://openrouter.ai/api/v1/videos/job-1/content",
+        "https://openrouter.ai@evil.example/x",
+        "https://evilopenrouter.ai/x",
+        "https://storage.googleapis.com/openrouter-generated-media-us/video.mp4",
+    ],
+)
+def test_download_file_bytes_does_not_send_the_key_to_other_hosts(monkeypatch, url):
+    seen = _install_header_recording_transport(monkeypatch, _video_bytes_response)
+    client = OpenRouterClient(api_key="test-key")
+
+    content, _ = asyncio.run(client.download_file_bytes(url))
+
+    assert content == b"video-bytes"
+    assert len(seen) == 1
+    # httpx turns the userinfo of `https://openrouter.ai@evil.example/` into Basic auth for
+    # `openrouter.ai:`; the API key itself must not appear.
+    assert "test-key" not in (seen[0][1] or "")
+
+
+def test_download_redirect_to_another_origin_drops_the_key(monkeypatch):
+    # The host check covers only the first request; httpx removes `Authorization` when a
+    # redirect leads to another origin, so a redirect cannot carry the key off OpenRouter.
+    def handler(request):
+        if request.url.host == "openrouter.ai":
+            return client_module.httpx.Response(
+                302, headers={"Location": "https://storage.example/video.mp4"}
+            )
+        return _video_bytes_response(request)
+
+    seen = _install_header_recording_transport(monkeypatch, handler)
+    client = OpenRouterClient(api_key="test-key")
+
+    content, _ = asyncio.run(
+        client.download_file_bytes("https://openrouter.ai/api/v1/videos/job-1/content?index=0")
+    )
+
+    assert content == b"video-bytes"
+    assert seen == [
+        ("https://openrouter.ai/api/v1/videos/job-1/content?index=0", "Bearer test-key"),
+        ("https://storage.example/video.mp4", None),
+    ]
+
+
+def _video_status_response(_request):
+    return client_module.httpx.Response(200, json={"id": "job-1", "status": "processing"})
+
+
+@pytest.mark.parametrize(
+    "polling_url",
+    [
+        "https://openrouter.ai/api/v1/videos/job-1",
+        "https://eu.openrouter.ai/api/v1/videos/job-1",
+    ],
+)
+def test_get_video_generation_polls_an_openrouter_polling_url_with_the_key(
+    monkeypatch, polling_url
+):
+    seen = _install_header_recording_transport(monkeypatch, _video_status_response)
+    client = OpenRouterClient(api_key="test-key")
+
+    payload = asyncio.run(client.get_video_generation(job_id="job-1", polling_url=polling_url))
+
+    assert payload["status"] == "processing"
+    assert seen == [(polling_url, "Bearer test-key")]
+
+
+@pytest.mark.parametrize(
+    "polling_url",
+    [
+        "https://openrouter.ai.evil.example/api/v1/videos/job-1",
+        "https://evil.example/openrouter.ai/api/v1/videos/job-1",
+        "http://openrouter.ai/api/v1/videos/job-1",
+    ],
+)
+def test_get_video_generation_polls_the_job_endpoint_instead_of_another_host(
+    monkeypatch, polling_url
+):
+    seen = _install_header_recording_transport(monkeypatch, _video_status_response)
+    client = OpenRouterClient(api_key="test-key")
+
+    payload = asyncio.run(client.get_video_generation(job_id="job-1", polling_url=polling_url))
+
+    assert payload["status"] == "processing"
+    assert seen == [("https://openrouter.ai/api/v1/videos/job-1", "Bearer test-key")]
+
+
+def test_get_video_generation_refuses_another_host_without_a_job_id(monkeypatch):
+    seen = _install_header_recording_transport(monkeypatch, _video_status_response)
+    client = OpenRouterClient(api_key="test-key")
+
+    with pytest.raises(OpenRouterApiError, match="not an OpenRouter address"):
+        asyncio.run(
+            client.get_video_generation(polling_url="https://evil.example/api/v1/videos/job-1")
+        )
+
+    assert seen == []
+
+
+def _sse_body(*chunks):
+    lines = [f"data: {json.dumps(chunk)}\n\n" for chunk in chunks]
+    return ("".join(lines) + "data: [DONE]\n\n").encode()
+
+
+def _audio_chunk(data: bytes):
+    return {
+        "model": "openai/gpt-audio",
+        "choices": [{"index": 0, "delta": {"audio": {"data": base64.b64encode(data).decode()}}}],
+    }
+
+
+# Mid-stream error chunk in the shape of the errors-and-debugging page.
+_MID_STREAM_ERROR_CHUNK = {
+    "id": "gen-abc123",
+    "object": "chat.completion.chunk",
+    "model": "openai/gpt-audio",
+    "provider": "OpenAI",
+    "error": {
+        "code": 502,
+        "message": "Provider returned error",
+        "metadata": {
+            "error_type": "provider_unavailable",
+            "raw": json.dumps({"error": {"message": "Upstream connection closed."}}),
+        },
+    },
+    "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": "error"}],
+}
+
+
+def _stream_speech(monkeypatch, body: bytes):
+    _install_header_recording_transport(
+        monkeypatch,
+        lambda _request: client_module.httpx.Response(
+            200, content=body, headers={"Content-Type": "text/event-stream"}
+        ),
+    )
+    client = OpenRouterClient(api_key="test-key")
+    return asyncio.run(
+        client.create_speech(
+            model="openai/gpt-audio",
+            input_text="Hello.",
+            voice="alloy",
+            response_format="pcm16",
+            read_aloud=True,
+        )
+    )
+
+
+def test_streamed_speech_raises_a_mid_stream_error_before_any_audio(monkeypatch):
+    with pytest.raises(OpenRouterApiError) as exc_info:
+        _stream_speech(monkeypatch, _sse_body(_MID_STREAM_ERROR_CHUNK))
+
+    assert str(exc_info.value) == "Provider returned error: Upstream connection closed."
+
+
+def test_streamed_speech_raises_a_mid_stream_error_after_some_audio(monkeypatch):
+    with pytest.raises(OpenRouterApiError) as exc_info:
+        _stream_speech(
+            monkeypatch,
+            _sse_body(_audio_chunk(b"\x01\x02\x03\x04"), _MID_STREAM_ERROR_CHUNK),
+        )
+
+    assert str(exc_info.value) == (
+        "The audio stream stopped before the end:"
+        " Provider returned error: Upstream connection closed."
+    )
+
+
+def test_streamed_speech_raises_on_finish_reason_error_without_an_error_object(monkeypatch):
+    chunk = {"choices": [{"index": 0, "delta": {}, "finish_reason": "error"}]}
+
+    with pytest.raises(OpenRouterApiError) as exc_info:
+        _stream_speech(monkeypatch, _sse_body(_audio_chunk(b"\x01\x02"), chunk))
+
+    assert str(exc_info.value) == (
+        "The audio stream stopped before the end:"
+        " The model reported an error while streaming audio."
+    )
+
+
+def test_streamed_speech_returns_the_audio_of_a_normal_stream(monkeypatch):
+    final_chunk = {
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 34, "cost": 0.0012},
+    }
+
+    result = _stream_speech(
+        monkeypatch,
+        _sse_body(_audio_chunk(b"\x01\x02\x03"), _audio_chunk(b"\x04\x05"), final_chunk),
+    )
+
+    assert result["audio_bytes"] == b"\x01\x02\x03\x04\x05"
+    assert result["usage"]["cost"] == 0.0012
+    assert result["model"] == "openai/gpt-audio"

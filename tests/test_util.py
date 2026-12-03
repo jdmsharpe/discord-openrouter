@@ -122,21 +122,56 @@ def test_extract_url_citations_leaves_out_uncited_urls():
     assert [citation["url"] for citation in citations] == ["https://example.com/quoted"]
 
 
-def test_extract_url_citations_returns_nothing_when_every_url_is_uncited():
-    assert (
-        extract_url_citations(
-            {"annotations": [_url_citation("https://example.com/consulted", uncited=True)]}
-        )
-        == []
+def test_extract_url_citations_lists_every_url_when_none_is_cited():
+    """URLs, titles, indices and flags of a live web-search reply on
+    `deepseek/deepseek-v4-flash`: every page carried `uncited: true` and zero indices,
+    including the page the answer linked."""
+    pages = [
+        ("https://github.com/encode/httpx/releases", "Releases · encode/httpx · GitHub"),
+        ("https://pypi.org/project/httpx/", "httpx v0.29.0"),
+        (
+            "https://libraries.io/pypi/httpx/versions",
+            "httpx published releases on PyPI - Libraries.io - security & maintenance data"
+            " for open source software",
+        ),
+        ("https://security.snyk.io/package/pip/httpx", "httpx | Snyk"),
+        ("https://pypi.org/project/httpx/0.28.1/", "httpx v0.28.1"),
+    ]
+    annotations = [
+        _url_citation(url, title=title, start_index=0, end_index=0, uncited=True)
+        for url, title in pages
+    ]
+
+    citations = extract_url_citations({"annotations": annotations})
+
+    assert [(citation["url"], citation["title"]) for citation in citations] == pages
+
+
+def test_extract_url_citations_lists_an_uncited_url_once_when_none_is_cited():
+    citations = extract_url_citations(
+        {
+            "annotations": [
+                _url_citation("https://example.com/consulted", title="First", uncited=True),
+                _url_citation("https://example.com/consulted", title="Second", uncited=True),
+            ]
+        }
     )
+
+    assert [(citation["url"], citation["title"]) for citation in citations] == [
+        ("https://example.com/consulted", "First")
+    ]
 
 
 def test_extract_url_citations_leaves_out_uncited_flag_on_the_annotation_itself():
     # The Responses API schema puts `uncited` on the annotation, not inside `url_citation`.
-    annotation = _url_citation("https://example.com/consulted")
-    annotation["uncited"] = True
+    consulted = _url_citation("https://example.com/consulted")
+    consulted["uncited"] = True
 
-    assert extract_url_citations({"annotations": [annotation]}) == []
+    citations = extract_url_citations(
+        {"annotations": [consulted, _url_citation("https://example.com/quoted")]}
+    )
+
+    assert [citation["url"] for citation in citations] == ["https://example.com/quoted"]
 
 
 def test_extract_url_citations_lists_a_url_cited_after_an_uncited_duplicate():
