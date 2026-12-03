@@ -23,7 +23,7 @@ A Discord bot for the OpenRouter API, built on Pycord 2.0. It provides chat with
 - **Attachments:** Text, images, PDFs, audio, video and other files. PDFs can use the `cloudflare-ai`, `mistral-ocr` or `native` parser.
 - **Reasoning:** Reasoning effort from `none` to `max` on models that support it. Reasoning details are kept across turns.
 - **Built-in tools:** OpenRouter's `web_search` and `datetime` server tools.
-- **Citations:** Web search citations appear in a Sources embed; pages the model only consulted are left out.
+- **Citations:** Web search citations appear in a Sources embed; pages the model only consulted are left out when OpenRouter marks others as cited.
 - **Media generation:**
   - **Images:** Generation and editing with any model that outputs images.
   - **Video:** Text-to-video and image-to-video through OpenRouter's `/videos` API.
@@ -86,7 +86,9 @@ Convert text to speech (up to 4096 characters).
 - **`voice`:** Voice name. Blank uses the model's first listed voice (`alloy` on OpenAI audio models).
 - **`instructions`:** Delivery instructions.
 - **`response_format`:** `mp3` (default), `wav`, `flac` or `opus`. Dedicated TTS models return MP3 or WAV and OpenAI audio models always WAV; the reply shows the voice and format you got.
+- With `response_format` left out, models that do not offer MP3 (Gemini TTS, HeyGen Voice) return WAV.
 - A WAV file over the upload limit is split into playable parts; an MP3 file over the limit returns an error.
+- If an audio chat model's stream fails partway, the reply shows the error instead of a cut-off clip.
 
 ### `/openrouter-tools stt`
 
