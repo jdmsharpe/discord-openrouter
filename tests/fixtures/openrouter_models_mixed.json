@@ -1,5 +1,5 @@
 {
-  "_source": "Real entries from keyless GET https://openrouter.ai/api/v1/models?output_modalities=all captured 2026-08-28 (the speech entry google/gemini-3.8-flash-tts captured 2026-10-08, the image+text entry google/gemini-nano-banana-2.1 captured 2026-10-15), one per output-modality shape the live catalog uses; trimmed to the keys parse_model_info reads, descriptions cut to 160 chars.",
+  "_source": "Real entries from keyless GET https://openrouter.ai/api/v1/models?output_modalities=all captured 2026-08-28 (the speech entry google/gemini-3.8-flash-tts captured 2026-10-08, the image+text entry google/gemini-nano-banana-3 captured 2026-12-12), one per output-modality shape the live catalog uses; trimmed to the keys parse_model_info reads, descriptions cut to 160 chars.",
   "data": [
     {
       "id": "bytedance-seed/seedream-5-0-pro",
@@ -64,11 +64,11 @@
       }
     },
     {
-      "id": "google/gemini-nano-banana-2.1",
-      "name": "Google: Nano Banana 2.1",
-      "canonical_slug": "google/gemini-nano-banana-2.1-20261006",
-      "description": "Nano Banana 2.1 (Gemini Nano Banana 2.1) is Google's image generation and editing model on the Flash tier, succeeding Nano Banana 2 and Nano Banana Pro. It impr",
-      "context_length": 65536,
+      "id": "google/gemini-nano-banana-3",
+      "name": "Google: Nano Banana 3",
+      "canonical_slug": "google/gemini-nano-banana-3-20261208",
+      "description": "Nano Banana 3 (Gemini Nano Banana 3) is Google's image generation and editing model, succeeding Nano Banana 2.1. It accepts text and image inputs and returns im",
+      "context_length": 131072,
       "architecture": {
         "input_modalities": [
           "image",

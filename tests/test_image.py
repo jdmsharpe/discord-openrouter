@@ -299,6 +299,25 @@ class TestRunImageCommand:
         assert kwargs["modalities"] == ["image", "text"]
         assert "no images were returned" in error_embed_factory.call_args.args[0]
 
+    def test_default_image_model_catalog_entry_is_nano_banana_3(
+        self, mixed_modality_catalog, mixed_modality_models
+    ):
+        # The fixture holds the real catalog entry of the default image model; pin its
+        # modalities and per-token prices so a default change also replaces the fixture entry.
+        assert DEFAULT_IMAGE_MODEL == "google/gemini-nano-banana-3"
+        model = mixed_modality_models[DEFAULT_IMAGE_MODEL]
+        assert model.canonical_slug == "google/gemini-nano-banana-3-20261208"
+        assert model.input_modalities == ["image", "text"]
+        assert model.output_modalities == ["image", "text"]
+        assert model.pricing.prompt == pytest.approx(0.0000015)
+        assert model.pricing.completion == pytest.approx(0.0000075)
+        assert model.pricing.web_search == pytest.approx(0.014)
+        raw_entry = next(
+            entry for entry in mixed_modality_catalog if entry["id"] == DEFAULT_IMAGE_MODEL
+        )
+        assert raw_entry["pricing"]["image_output"] == "0.00003"
+        assert "google/gemini-nano-banana-2.1" not in mixed_modality_models
+
     def test_image_only_live_model_requests_image_modality_alone(self, mixed_modality_models):
         cog = _make_cog()
         ctx = _make_ctx()
